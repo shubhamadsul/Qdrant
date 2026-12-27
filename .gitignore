@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Project-specific (PDF -> Qdrant pipeline) ---
+# Per-machine ingestion state (regenerated on each host)
+ingestion_manifest.json
+# Bulk backups (if you export the Qdrant volume)
+qdrant_storage_backup.tar.gz
+# Local agent/tooling config
+.claude/

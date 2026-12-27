@@ -2,14 +2,17 @@
 # Local host and future VM alike:  docker compose up -d
 services:
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.21.0   # pinned for reproducibility on the VM
     container_name: qdrant-Unstructured
     restart: unless-stopped
     ports:
-      - "6333:6333"   # HTTP / REST
+      - "6333:6333"   # HTTP / REST (Qdrant's original default port)
       - "6334:6334"   # gRPC
     volumes:
       - qdrant_pdf_storage:/qdrant/storage
 
 volumes:
+  # Reuse the existing volume so ingested vectors survive container changes.
+  # On a fresh VM, compose creates it automatically.
   qdrant_pdf_storage:
+    name: qdrant_pdf_storage

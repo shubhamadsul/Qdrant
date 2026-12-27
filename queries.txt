@@ -1,0 +1,7 @@
+# One query per line. Blank lines and lines starting with # are ignored.
+# Run them all with:  python search_pdfs.py   (no arguments)
+# Or override a single query inline:  python search_pdfs.py "your query" 3
+
+What are the key goals of the National Education Policy 2020?
+How is teacher training and recruitment handled?
+What is the proposed curriculum structure for school students?

@@ -28,7 +28,7 @@
     width: 100%; padding: 6px 8px; font-size: 0.8rem;
     border: 1px solid var(--border); border-radius: 6px;
   }
-  .settings > div { flex: 1 1 160px; }
+  .settings > div { flex: 1 1 150px; }
 
   .searchbar { display: flex; gap: 10px; }
   .searchbar input[type="text"] {
@@ -48,6 +48,9 @@
   .qa { border-left: 3px solid var(--accent); }
   .qa .q { font-weight: 600; font-size: 1.05rem; margin-bottom: 10px; }
   .qa .a-label { color: var(--muted); font-size: 0.8rem; margin-bottom: 8px; }
+  .qa .answer { background: #ecfdf3; border: 1px solid #a6f4c5; border-radius: 8px;
+                padding: 12px 14px; margin-bottom: 12px; font-size: 0.95rem;
+                line-height: 1.5; white-space: pre-wrap; }
   .hit { background: var(--accent-soft); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
   .hit .meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 5px; }
   .hit .meta b { color: var(--ink); }
@@ -81,6 +84,14 @@
       <label>Embed model</label>
       <input id="model" value="qwen3-embedding:0.6b">
     </div>
+    <div>
+      <label>Answer model (RAG)</label>
+      <input id="ragModel" value="qwen3:0.6b">
+    </div>
+    <div>
+      <label>Qdrant API key (optional)</label>
+      <input id="apiKey" type="password" placeholder="leave empty if no auth">
+    </div>
   </div>
 
   <div class="card">
@@ -100,9 +111,16 @@
 const $ = id => document.getElementById(id);
 
 // Remember settings across reloads
-for (const id of ["ollamaUrl", "qdrantUrl", "collection", "model"]) {
+const SETTINGS = ["ollamaUrl", "qdrantUrl", "collection", "model", "ragModel", "apiKey"];
+
+const SYSTEM_PROMPT =
+  "You are a precise assistant. Answer the question using only the provided " +
+  "document chunks. If the chunks do not contain the answer, say: " +
+  "'The documents do not contain enough information to answer this.' " +
+  "Cite sources briefly, e.g. (NEP_Final_English_0.pdf, page 7).";
+for (const id of SETTINGS) {
   const saved = localStorage.getItem(id);
-  if (saved) $(id).value = saved;
+  if (saved !== null) $(id).value = saved;
   $(id).addEventListener("change", () => localStorage.setItem(id, $(id).value));
 }
 
@@ -134,17 +152,50 @@ async function runSearch() {
     if (!embResp.ok) throw new Error(`Ollama error ${embResp.status}: ${await embResp.text()}`);
     const vector = (await embResp.json()).embeddings[0];
 
-    // 2. Similarity search in Qdrant
+    // 2. Similarity search in Qdrant (api-key header when a key is set)
     $("status").textContent = "Searching Qdrant...";
-    const qResp = await fetch(`${$("qdrantUrl").value}/collections/${encodeURIComponent($("collection").value)}/points/query`, {
+    const headers = { "Content-Type": "application/json" };
+    const key = $("apiKey").value.trim();
+    if (key) headers["api-key"] = key;
+    const qResp = await fetch(
+      `${$("qdrantUrl").value}/collections/${encodeURIComponent($("collection").value)}/points/query`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ query: vector, limit: topK, with_payload: true }),
     });
     if (!qResp.ok) throw new Error(`Qdrant error ${qResp.status}: ${await qResp.text()}`);
     const hits = (await qResp.json()).result.points;
 
-    renderResults(query, hits);
+    // RAG: ask the chat model for a direct answer from the retrieved chunks.
+    let answer = null;
+    if (hits.length) {
+      $("status").textContent = "Generating answer...";
+      const context = hits.map((h, i) => {
+        const p = h.payload || {};
+        return `[Chunk ${i + 1}] (${p.source_name || "?"}, page ${p.page_number ?? "?"}): ${p.text || ""}`;
+      }).join("\n\n");
+      try {
+        const chatResp = await fetch($("ollamaUrl").value + "/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: $("ragModel").value,
+            stream: false,
+            messages: [
+              { role: "system", content: SYSTEM_PROMPT },
+              { role: "user", content:
+                `Document chunks:\n\n${context}\n\nQuestion: ${query}\n\n` +
+                `Answer concisely using only the chunks above.` },
+            ],
+          }),
+        });
+        if (chatResp.ok) {
+          answer = (await chatResp.json()).message.content.trim();
+        }
+      } catch (e) { /* answer is optional — chunks still render */ }
+    }
+
+    renderResults(query, hits, answer);
   } catch (err) {
     $("error").textContent = err.message +
       " — check that Ollama and Qdrant are running and the URLs above are correct.";
@@ -155,13 +206,18 @@ async function runSearch() {
   }
 }
 
-function renderResults(query, hits) {
+function renderResults(query, hits, answer) {
   if (!hits.length) {
     $("results").innerHTML =
       `<div class="card status">No results — is the collection populated? Run ingest_pdfs.py first.</div>`;
     return;
   }
-  let html = `<div class="card qa"><div class="q">Q: ${esc(query)}</div><div class="a-label">A:</div>`;
+  let html = `<div class="card qa"><div class="q">Q: ${esc(query)}</div>`;
+  if (answer) {
+    html += `<div class="answer">${esc(answer)}</div><div class="a-label">Supporting chunks:</div>`;
+  } else {
+    html += `<div class="a-label">A:</div>`;
+  }
   hits.forEach((hit, i) => {
     const p = hit.payload || {};
     const meta = [

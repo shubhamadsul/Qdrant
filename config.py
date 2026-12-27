@@ -1,20 +1,24 @@
 """Shared configuration for the PDF -> Qdrant pipeline.
 
-Every value can be overridden with an environment variable (used when moving
-to a VM: set OLLAMA_URL / QDRANT_URL there, no code changes needed).
+Every value can be overridden with an environment variable or via a .env
+file in the project root (handy when moving to a VM: set OLLAMA_URL /
+QDRANT_URL / QDRANT_API_KEY there, no code changes needed).
 """
 
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()  # reads .env from the project root, if present
+
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "qwen3-embedding:0.6b")
+RAG_MODEL = os.environ.get("RAG_MODEL", "qwen3:0.6b")  # chat model for RAG answers
 
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None  # None = no auth
 COLLECTION = os.environ.get("QDRANT_COLLECTION", "pdfs")
 
-# Fallback dimension for qwen3-embedding:0.6b (MRL default). The ingest script
-# verifies against the model's actual output on first embed.
-VECTOR_SIZE = 1024
 DISTANCE = "COSINE"
 
 PDF_DIR = "pdfs"

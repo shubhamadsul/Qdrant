@@ -34,7 +34,7 @@ from qdrant_client.models import (
 )
 
 from config import (
-    OLLAMA_URL, EMBED_MODEL, QDRANT_URL, COLLECTION,
+    OLLAMA_URL, EMBED_MODEL, QDRANT_URL, QDRANT_API_KEY, COLLECTION,
     DISTANCE, PDF_DIR, CHUNK_SIZE, CHUNK_OVERLAP,
     DEFAULT_SOURCE_TYPE, DEFAULT_DOCUMENT_VERSION,
 )
@@ -221,42 +221,46 @@ def main() -> None:
     print(f"Embedding with {EMBED_MODEL} via Ollama...")
     try:
         vectors = embed_all(all_records)
-    except requests.HTTPError as e:
-        body = e.response.text if e.response is not None else str(e)
-        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {body}\n"
+    except requests.RequestException as e:
+        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {e}\n"
                  f"Is Ollama running and is '{EMBED_MODEL}' pulled? "
                  f"Try: ollama pull {EMBED_MODEL}")
 
     dim = len(vectors[0])
     print(f"Model returns {dim}-dimensional vectors.")
 
-    client = QdrantClient(url=QDRANT_URL)
-    collections = [c.name for c in client.get_collections().collections]
-    if COLLECTION not in collections:
-        client.create_collection(
-            collection_name=COLLECTION,
-            vectors_config=VectorParams(size=dim, distance=Distance[DISTANCE]),
-        )
-        print(f"Created collection '{COLLECTION}' (size={dim}, distance={DISTANCE})")
-    else:
-        info = client.get_collection(COLLECTION)
-        if info.config.params.vectors.size != dim:
-            sys.exit(
-                f"Collection '{COLLECTION}' has vectors of size "
-                f"{info.config.params.vectors.size}, but the model returns {dim}. "
-                f"Delete the collection or use a consistent model."
+    try:
+        client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+        collections = [c.name for c in client.get_collections().collections]
+        if COLLECTION not in collections:
+            client.create_collection(
+                collection_name=COLLECTION,
+                vectors_config=VectorParams(size=dim, distance=Distance[DISTANCE]),
             )
+            print(f"Created collection '{COLLECTION}' (size={dim}, distance={DISTANCE})")
+        else:
+            info = client.get_collection(COLLECTION)
+            if info.config.params.vectors.size != dim:
+                sys.exit(
+                    f"Collection '{COLLECTION}' has vectors of size "
+                    f"{info.config.params.vectors.size}, but the model returns {dim}. "
+                    f"Delete the collection or use a consistent model."
+                )
 
-    # Replace chunks for changed files, keep everything else untouched.
-    for pdf_path, file_hash, status in to_ingest:
-        if status == "replaced":
-            delete_file_points(client, pdf_path.name)
+        # Replace chunks for changed files, keep everything else untouched.
+        for pdf_path, file_hash, status in to_ingest:
+            if status == "replaced":
+                delete_file_points(client, pdf_path.name)
 
-    points = [
-        PointStruct(id=r["point_id"], vector=v, payload=r["payload"])
-        for r, v in zip(all_records, vectors)
-    ]
-    client.upsert(collection_name=COLLECTION, points=points)
+        points = [
+            PointStruct(id=r["point_id"], vector=v, payload=r["payload"])
+            for r, v in zip(all_records, vectors)
+        ]
+        client.upsert(collection_name=COLLECTION, points=points)
+        count = client.count(COLLECTION).count
+    except requests.RequestException as e:
+        sys.exit(f"Qdrant request failed ({QDRANT_URL}): {e}\n"
+                 f"Is Qdrant running (docker compose up -d) and is the URL/API key correct?")
 
     today = date.today().isoformat()
     for name, (file_hash, n_chunks) in all_hashes.items():
@@ -269,7 +273,6 @@ def main() -> None:
         }
     save_manifest(manifest)
 
-    count = client.count(COLLECTION).count
     print(f"Ingested {len(points)} new chunks; collection now holds {count} points.")
 
 

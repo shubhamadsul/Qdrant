@@ -8,7 +8,7 @@ Usage:
 Query files: one query per line; blank lines and lines starting with # are
 ignored. Embeds each query with qwen3-embedding:0.6b via Ollama and runs a
 similarity search against the Qdrant collection, printing the top matches
-with source file, page, section, and chunk text.
+as Q&A blocks with source file, page, section, and chunk text.
 """
 
 import sys
@@ -17,9 +17,17 @@ from pathlib import Path
 import requests
 from qdrant_client import QdrantClient
 
-from config import OLLAMA_URL, EMBED_MODEL, QDRANT_URL, COLLECTION
+from config import (OLLAMA_URL, EMBED_MODEL, RAG_MODEL,
+                    QDRANT_URL, QDRANT_API_KEY, COLLECTION)
 
 QUERIES_FILE = "queries.txt"
+
+SYSTEM_PROMPT = (
+    "You are a precise assistant. Answer the question using only the provided "
+    "document chunks. If the chunks do not contain the answer, say: "
+    "'The documents do not contain enough information to answer this.' "
+    "Cite sources briefly, e.g. (NEP_Final_English_0.pdf, page 7)."
+)
 
 
 def embed_query(text: str) -> list[float]:
@@ -32,6 +40,39 @@ def embed_query(text: str) -> list[float]:
     return resp.json()["embeddings"][0]
 
 
+def generate_answer(query: str, hits: list) -> str | None:
+    """RAG: synthesize a direct answer from the retrieved chunks."""
+    if not hits:
+        return None
+    context = "\n\n".join(
+        f"[Chunk {i + 1}] ({h.payload.get('source_name', '?')}, "
+        f"page {h.payload.get('page_number', '?')}): {h.payload.get('text', '')}"
+        for i, h in enumerate(hits)
+    )
+    try:
+        resp = requests.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": RAG_MODEL,
+                "stream": False,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content":
+                        f"Document chunks:\n\n{context}\n\n"
+                        f"Question: {query}\n\n"
+                        f"Answer concisely using only the chunks above."},
+                ],
+            },
+            timeout=300,
+        )
+        resp.raise_for_status()
+        return resp.json()["message"]["content"].strip()
+    except requests.RequestException as e:
+        print(f"  (RAG answer skipped: {e} — is '{RAG_MODEL}' pulled? "
+              f"ollama pull {RAG_MODEL})")
+        return None
+
+
 def load_queries(path: Path) -> list[str]:
     queries = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -41,20 +82,16 @@ def load_queries(path: Path) -> list[str]:
     return queries
 
 
-WIDTH = 70
-
-
 def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
     """Run one query and print the result as a Q&A block."""
-    print("\n" + "=" * WIDTH)
+    print("\n" + "=" * 70)
     print(f"Q: {query}")
-    print("-" * WIDTH)
+    print("-" * 70)
 
     try:
         vector = embed_query(query)
-    except requests.HTTPError as e:
-        body = e.response.text if e.response is not None else str(e)
-        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {body}")
+    except requests.RequestException as e:
+        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {e}")
 
     hits = client.query_points(
         collection_name=COLLECTION,
@@ -66,7 +103,13 @@ def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
         print("A: No results (is the collection populated? run ingest_pdfs.py first).")
         return
 
-    print("A:")
+    # RAG: direct answer synthesized from the retrieved chunks.
+    answer = generate_answer(query, hits)
+    if answer:
+        print(f"\nA: {answer}")
+        print("\nSupporting chunks:")
+    else:
+        print("A:")
     for rank, hit in enumerate(hits, start=1):
         p = hit.payload or {}
         score = hit.score
@@ -83,7 +126,11 @@ def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
 
 def main() -> None:
     args = sys.argv[1:]
-    client = QdrantClient(url=QDRANT_URL)
+
+    try:
+        client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    except Exception as e:  # unexpected client construction failure
+        sys.exit(f"Could not connect to Qdrant ({QDRANT_URL}): {e}")
 
     if args and args[0] == "--file":
         if len(args) < 2:

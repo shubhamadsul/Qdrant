@@ -1,36 +1,39 @@
-# PDF → Qdrant vector store (qwen3-embedding:0.6b)
+# PDF → Qdrant Vector Store (qwen3-embedding:0.6b)
 
 Semantic search over PDF documents. PDFs are chunked, embedded with
 `qwen3-embedding:0.6b` via Ollama, and stored in a Qdrant collection.
+Search from the command line, a query file, or a browser UI.
 
 ## Stack
 
-- **Qdrant** — Docker container `qdrant-pdf` at `http://localhost:6333`,
-  data persisted in the `qdrant_pdf_storage` volume. Auto-restarts with
-  `--restart unless-stopped`; also defined in `docker-compose.yml`.
-- **Ollama** — native Windows app at `http://localhost:11434` (autostarts at
-  login), model `qwen3-embedding:0.6b` (1024-dim vectors, cosine distance).
+- **Qdrant** — Docker container `qdrant-Unstructured` at `http://localhost:6333`,
+  data persisted in the `qdrant_pdf_storage` volume, API-key protected.
+  Auto-restarts with `restart: unless-stopped`; defined in `docker-compose.yml`.
+- **Ollama** — local embedding server at `http://localhost:11434`, model
+  `qwen3-embedding:0.6b` (1024-dim vectors, cosine distance).
+- **RAG answers** — a local chat model (`qwen3:0.6b`, configurable via
+  `RAG_MODEL` / the UI's "Answer model" field) synthesizes a direct answer
+  from the retrieved chunks; the chunks are shown alongside as evidence.
 
-## Moving to a VM
+## Quick start
 
-No code changes needed — `config.py` reads environment variables:
+```bash
+# 1. Qdrant
+cp .env.example .env        # then set QDRANT_API_KEY to a real secret
+docker compose up -d
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama server address |
-| `EMBED_MODEL` | `qwen3-embedding:0.6b` | Embedding model tag |
-| `QDRANT_URL` | `http://localhost:6333` | Qdrant server address |
-| `QDRANT_COLLECTION` | `pdfs` | Collection name |
+# 2. Embeddings
+ollama pull qwen3-embedding:0.6b
 
-Steps on the VM:
+# 3. Python deps
+pip install -r requirements.txt
 
-1. Copy this folder (scripts + `pdfs/` + `ingestion_manifest.json`).
-2. `docker compose up -d` (starts Qdrant with persistence).
-3. Install Ollama and `ollama pull qwen3-embedding:0.6b`.
-4. To carry the existing vectors over, either copy the Qdrant volume
-   (`docker run --rm -v qdrant_pdf_storage:/qdrant/storage -v ${PWD}:/backup
-   alpine cp -a /qdrant/storage /backup/qdrant_backup`) or just re-run
-   `python ingest_pdfs.py` on the VM to rebuild from the PDFs.
+# 4. Ingest your PDFs (put them in pdfs/ first)
+python ingest_pdfs.py
+
+# 5. Search
+python search_pdfs.py "your question"
+```
 
 ## Usage
 
@@ -62,14 +65,27 @@ Steps on the VM:
 
    then browse to `http://localhost:8000/ui.html`. (Opening `ui.html`
    directly as a file doesn't work in most browsers — the page's origin is
-   `null` and Ollama/Qdrant reject it.) Type a question, pick how many
-   results, hit Search. The Ollama/Qdrant URLs and model are editable at the
-   top and remembered between visits (handy after moving to a VM).
+   `null` and Ollama/Qdrant reject it.) The Ollama/Qdrant URLs, model, and
+   API key are editable at the top and remembered between visits.
+
+## Configuration
+
+`config.py` reads environment variables (also loaded from `.env` via
+python-dotenv):
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server address |
+| `EMBED_MODEL` | `qwen3-embedding:0.6b` | Embedding model tag |
+| `RAG_MODEL` | `qwen3:0.6b` | Chat model that writes the answer |
+| `QDRANT_URL` | `http://localhost:6333` | Qdrant server address |
+| `QDRANT_API_KEY` | *(none)* | Only needed if you enable Qdrant API-key auth |
+| `QDRANT_COLLECTION` | `pdfs` | Collection name |
 
 ## Incremental ingestion
 
-`ingestion_manifest.json` records each ingested file's SHA-256. On later
-runs:
+`ingestion_manifest.json` (per-machine, gitignored) records each ingested
+file's SHA-256. On later runs:
 
 - **Unchanged file** → skipped; existing chunks are never overwritten.
 - **New file** → its chunks are added; existing chunks untouched.
@@ -102,16 +118,22 @@ Defaults for `--source-type` and `--document-version` live in `config.py`.
 Audio/video and spreadsheet extensions can be added the same way when those
 source types are introduced.
 
-## Files
+## Repository layout
 
-| File | Purpose |
-|---|---|
-| `config.py` | URLs, model name, collection, chunking parameters, schema defaults |
-| `ingest_pdfs.py` | extract → chunk → embed → upsert into Qdrant (incremental) |
-| `search_pdfs.py` | embed a query and run similarity search |
-| `queries.txt` | saved queries, one per line (run with no arguments) |
-| `ui.html` | browser search UI — open directly, no server needed |
-| `ingestion_manifest.json` | file → SHA-256 map driving incremental ingestion |
+```
+.
+├── config.py            # URLs, model, collection, chunking, schema defaults
+├── ingest_pdfs.py       # extract → chunk → embed → upsert (incremental)
+├── search_pdfs.py       # CLI search with Q&A output
+├── ui.html              # browser search UI (serve over HTTP)
+├── queries.txt          # saved queries, one per line
+├── requirements.txt     # Python dependencies
+├── docker-compose.yml   # Qdrant service (pinned image, API key, volume)
+├── .env.example         # template for QDRANT_API_KEY
+├── docs/
+│   └── MIGRATION_TO_VM.md
+└── pdfs/                # your documents
+```
 
 ## Notes
 
@@ -119,3 +141,4 @@ source types are introduced.
   (tune `CHUNK_SIZE` / `CHUNK_OVERLAP` in `config.py`).
 - If Ollama or Qdrant isn't running, the scripts fail with a message telling
   you which service to start.
+- Moving to a VM? See [docs/MIGRATION_TO_VM.md](docs/MIGRATION_TO_VM.md).
