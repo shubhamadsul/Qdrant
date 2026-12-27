@@ -9,6 +9,9 @@ skipped (existing chunks are never overwritten); new files are added, and
 changed files replace only their own chunks (old points deleted by
 source_name filter, new ones upserted).
 
+The pipeline is also exposed as ingest() for programmatic use
+(e.g. watch_pdfs.py auto-triggers it when new PDFs appear).
+
 Chunk payload schema (all chunks):
     chunk_id, source_id, source_name, source_type, ingestion_date,
     chunk_index, text
@@ -168,24 +171,26 @@ def delete_file_points(client: QdrantClient, source_name: str) -> None:
     )
 
 
-# ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- pipeline
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest PDFs into Qdrant.")
-    parser.add_argument("pdf_dir", nargs="?", default=PDF_DIR)
-    parser.add_argument("--source-type", default=DEFAULT_SOURCE_TYPE,
-                        choices=sorted(SOURCE_TYPES))
-    parser.add_argument("--document-version", default=DEFAULT_DOCUMENT_VERSION)
-    args = parser.parse_args()
+def ingest(pdf_dir: Path | str = PDF_DIR,
+           source_type: str = DEFAULT_SOURCE_TYPE,
+           doc_version: str = DEFAULT_DOCUMENT_VERSION) -> dict:
+    """Run the full pipeline over a directory of PDFs.
 
-    pdf_dir = Path(args.pdf_dir)
+    Returns a summary dict: {"ingested": int, "skipped": [names],
+    "total_points": int}. Raises on service failures so callers (e.g. the
+    watcher) can log and keep running.
+    """
+    pdf_dir = Path(pdf_dir)
     if not pdf_dir.is_dir():
-        sys.exit(f"PDF directory not found: {pdf_dir}")
+        raise FileNotFoundError(f"PDF directory not found: {pdf_dir}")
 
     # One case-insensitive glob; dedupe by resolved path (Windows-safe).
     pdf_files = sorted({p.resolve() for p in pdf_dir.glob("*.pdf")})
     if not pdf_files:
-        sys.exit(f"No PDF files found in {pdf_dir.resolve()}")
+        return {"ingested": 0, "skipped": [], "total_points": None,
+                "note": f"no PDF files found in {pdf_dir.resolve()}"}
 
     manifest = load_manifest()
     to_ingest, skipped = [], []
@@ -203,64 +208,53 @@ def main() -> None:
 
     if not to_ingest:
         print("Nothing new to ingest.")
-        return
+        return {"ingested": 0, "skipped": skipped, "total_points": None}
 
     # Build chunk records for new/changed files.
     all_records, all_hashes = [], {}
     for pdf_path, file_hash, status in to_ingest:
         print(f"  {status.upper()}: {pdf_path.name}")
-        records = build_records(pdf_path, file_hash, args.source_type,
-                                args.document_version)
+        records = build_records(pdf_path, file_hash, source_type, doc_version)
         if records:
             all_records.extend(records)
             all_hashes[pdf_path.name] = (file_hash, len(records))
 
     if not all_records:
-        sys.exit("Nothing to ingest.")
+        return {"ingested": 0, "skipped": skipped, "total_points": None,
+                "note": "no extractable text in any PDF"}
 
     print(f"Embedding with {EMBED_MODEL} via Ollama...")
-    try:
-        vectors = embed_all(all_records)
-    except requests.RequestException as e:
-        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {e}\n"
-                 f"Is Ollama running and is '{EMBED_MODEL}' pulled? "
-                 f"Try: ollama pull {EMBED_MODEL}")
-
+    vectors = embed_all(all_records)
     dim = len(vectors[0])
     print(f"Model returns {dim}-dimensional vectors.")
 
-    try:
-        client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
-        collections = [c.name for c in client.get_collections().collections]
-        if COLLECTION not in collections:
-            client.create_collection(
-                collection_name=COLLECTION,
-                vectors_config=VectorParams(size=dim, distance=Distance[DISTANCE]),
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    collections = [c.name for c in client.get_collections().collections]
+    if COLLECTION not in collections:
+        client.create_collection(
+            collection_name=COLLECTION,
+            vectors_config=VectorParams(size=dim, distance=Distance[DISTANCE]),
+        )
+        print(f"Created collection '{COLLECTION}' (size={dim}, distance={DISTANCE})")
+    else:
+        info = client.get_collection(COLLECTION)
+        if info.config.params.vectors.size != dim:
+            raise ValueError(
+                f"Collection '{COLLECTION}' has vectors of size "
+                f"{info.config.params.vectors.size}, but the model returns {dim}. "
+                f"Delete the collection or use a consistent model."
             )
-            print(f"Created collection '{COLLECTION}' (size={dim}, distance={DISTANCE})")
-        else:
-            info = client.get_collection(COLLECTION)
-            if info.config.params.vectors.size != dim:
-                sys.exit(
-                    f"Collection '{COLLECTION}' has vectors of size "
-                    f"{info.config.params.vectors.size}, but the model returns {dim}. "
-                    f"Delete the collection or use a consistent model."
-                )
 
-        # Replace chunks for changed files, keep everything else untouched.
-        for pdf_path, file_hash, status in to_ingest:
-            if status == "replaced":
-                delete_file_points(client, pdf_path.name)
+    # Replace chunks for changed files, keep everything else untouched.
+    for pdf_path, file_hash, status in to_ingest:
+        if status == "replaced":
+            delete_file_points(client, pdf_path.name)
 
-        points = [
-            PointStruct(id=r["point_id"], vector=v, payload=r["payload"])
-            for r, v in zip(all_records, vectors)
-        ]
-        client.upsert(collection_name=COLLECTION, points=points)
-        count = client.count(COLLECTION).count
-    except requests.RequestException as e:
-        sys.exit(f"Qdrant request failed ({QDRANT_URL}): {e}\n"
-                 f"Is Qdrant running (docker compose up -d) and is the URL/API key correct?")
+    points = [
+        PointStruct(id=r["point_id"], vector=v, payload=r["payload"])
+        for r, v in zip(all_records, vectors)
+    ]
+    client.upsert(collection_name=COLLECTION, points=points)
 
     today = date.today().isoformat()
     for name, (file_hash, n_chunks) in all_hashes.items():
@@ -268,12 +262,33 @@ def main() -> None:
             "sha256": file_hash,
             "ingestion_date": today,
             "chunks": n_chunks,
-            "source_type": args.source_type,
-            "document_version": args.document_version,
+            "source_type": source_type,
+            "document_version": doc_version,
         }
     save_manifest(manifest)
 
+    count = client.count(COLLECTION).count
     print(f"Ingested {len(points)} new chunks; collection now holds {count} points.")
+    return {"ingested": len(points), "skipped": skipped, "total_points": count}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Ingest PDFs into Qdrant.")
+    parser.add_argument("pdf_dir", nargs="?", default=PDF_DIR)
+    parser.add_argument("--source-type", default=DEFAULT_SOURCE_TYPE,
+                        choices=sorted(SOURCE_TYPES))
+    parser.add_argument("--document-version", default=DEFAULT_DOCUMENT_VERSION)
+    args = parser.parse_args()
+
+    try:
+        ingest(args.pdf_dir, args.source_type, args.document_version)
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+    except requests.RequestException as e:
+        sys.exit(f"Service call failed: {e}\n"
+                 f"Is Ollama ({OLLAMA_URL}) and Qdrant ({QDRANT_URL}) running?")
+    except ValueError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

@@ -45,6 +45,18 @@ python search_pdfs.py "your question"
    python ingest_pdfs.py some/folder --source-type research_paper --document-version v2.1
    ```
 
+   **Or let the watcher do it automatically** — drop PDFs into `pdfs/` and
+   the full pipeline runs by itself:
+
+   ```
+   python watch_pdfs.py             # watches ./pdfs, triggers ingest on new/changed PDFs
+   ```
+
+   The watcher debounces multi-step file copies, runs an initial pass at
+   startup (catching files added while it was off), and keeps ingesting even
+   if one file fails. On the VM, run it under systemd (see migration guide)
+   or in a tmux session.
+
 3. Search — either a one-off query on the command line, or queries kept in
    `queries.txt` (one per line, `#` for comments):
 
@@ -124,6 +136,7 @@ source types are introduced.
 .
 ├── config.py            # URLs, model, collection, chunking, schema defaults
 ├── ingest_pdfs.py       # extract → chunk → embed → upsert (incremental)
+├── watch_pdfs.py        # auto-triggers ingestion when PDFs are added
 ├── search_pdfs.py       # CLI search with Q&A output
 ├── ui.html              # browser search UI (serve over HTTP)
 ├── queries.txt          # saved queries, one per line
