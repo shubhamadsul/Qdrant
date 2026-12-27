@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PDF Vector Search</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #1c2330; --muted: #667085;
+    --accent: #2563eb; --accent-soft: #eff4ff; --border: #e4e7ec;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 18px; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 14px;
+  }
+  .settings { display: flex; flex-wrap: wrap; gap: 10px; }
+  .settings label { font-size: 0.72rem; color: var(--muted); display: block; margin-bottom: 3px; }
+  .settings input {
+    width: 100%; padding: 6px 8px; font-size: 0.8rem;
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  .settings > div { flex: 1 1 160px; }
+
+  .searchbar { display: flex; gap: 10px; }
+  .searchbar input[type="text"] {
+    flex: 1; padding: 12px 14px; font-size: 1rem;
+    border: 1px solid var(--border); border-radius: 8px;
+  }
+  .searchbar input[type="number"] {
+    width: 64px; padding: 12px 8px; font-size: 1rem; text-align: center;
+    border: 1px solid var(--border); border-radius: 8px;
+  }
+  .searchbar button {
+    padding: 12px 22px; font-size: 1rem; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: #fff; border: none; border-radius: 8px;
+  }
+  .searchbar button:disabled { opacity: 0.6; cursor: wait; }
+
+  .qa { border-left: 3px solid var(--accent); }
+  .qa .q { font-weight: 600; font-size: 1.05rem; margin-bottom: 10px; }
+  .qa .a-label { color: var(--muted); font-size: 0.8rem; margin-bottom: 8px; }
+  .hit { background: var(--accent-soft); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  .hit .meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 5px; }
+  .hit .meta b { color: var(--ink); }
+  .hit .text { font-size: 0.9rem; line-height: 1.45; white-space: pre-wrap; }
+
+  .status { font-size: 0.9rem; color: var(--muted); padding: 6px 2px; }
+  .error { color: #b42318; background: #fef3f2; border: 1px solid #fda29b;
+           border-radius: 8px; padding: 10px 12px; font-size: 0.9rem; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PDF Vector Search</h1>
+  <div class="sub">Semantic search over ingested PDFs &mdash; Qdrant + qwen3-embedding:0.6b</div>
+
+  <div class="card settings">
+    <div>
+      <label>Ollama URL</label>
+      <input id="ollamaUrl" value="http://localhost:11434">
+    </div>
+    <div>
+      <label>Qdrant URL</label>
+      <input id="qdrantUrl" value="http://localhost:6333">
+    </div>
+    <div>
+      <label>Collection</label>
+      <input id="collection" value="pdfs">
+    </div>
+    <div>
+      <label>Embed model</label>
+      <input id="model" value="qwen3-embedding:0.6b">
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="searchbar">
+      <input type="text" id="query" placeholder="Ask a question about your documents..." autofocus>
+      <input type="number" id="topK" value="5" min="1" max="20" title="Number of results">
+      <button id="searchBtn" onclick="runSearch()">Search</button>
+    </div>
+  </div>
+
+  <div id="status" class="status hidden"></div>
+  <div id="error" class="error hidden"></div>
+  <div id="results"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// Remember settings across reloads
+for (const id of ["ollamaUrl", "qdrantUrl", "collection", "model"]) {
+  const saved = localStorage.getItem(id);
+  if (saved) $(id).value = saved;
+  $(id).addEventListener("change", () => localStorage.setItem(id, $(id).value));
+}
+
+$("query").addEventListener("keydown", e => { if (e.key === "Enter") runSearch(); });
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function runSearch() {
+  const query = $("query").value.trim();
+  if (!query) return;
+  const topK = Math.max(1, Math.min(20, parseInt($("topK").value) || 5));
+
+  $("searchBtn").disabled = true;
+  $("results").innerHTML = "";
+  $("error").classList.add("hidden");
+  $("status").textContent = "Embedding query...";
+  $("status").classList.remove("hidden");
+
+  try {
+    // 1. Embed the query via Ollama
+    const embResp = await fetch($("ollamaUrl").value + "/api/embed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: $("model").value, input: [query] }),
+    });
+    if (!embResp.ok) throw new Error(`Ollama error ${embResp.status}: ${await embResp.text()}`);
+    const vector = (await embResp.json()).embeddings[0];
+
+    // 2. Similarity search in Qdrant
+    $("status").textContent = "Searching Qdrant...";
+    const qResp = await fetch(`${$("qdrantUrl").value}/collections/${encodeURIComponent($("collection").value)}/points/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: vector, limit: topK, with_payload: true }),
+    });
+    if (!qResp.ok) throw new Error(`Qdrant error ${qResp.status}: ${await qResp.text()}`);
+    const hits = (await qResp.json()).result.points;
+
+    renderResults(query, hits);
+  } catch (err) {
+    $("error").textContent = err.message +
+      " — check that Ollama and Qdrant are running and the URLs above are correct.";
+    $("error").classList.remove("hidden");
+  } finally {
+    $("status").classList.add("hidden");
+    $("searchBtn").disabled = false;
+  }
+}
+
+function renderResults(query, hits) {
+  if (!hits.length) {
+    $("results").innerHTML =
+      `<div class="card status">No results — is the collection populated? Run ingest_pdfs.py first.</div>`;
+    return;
+  }
+  let html = `<div class="card qa"><div class="q">Q: ${esc(query)}</div><div class="a-label">A:</div>`;
+  hits.forEach((hit, i) => {
+    const p = hit.payload || {};
+    const meta = [
+      `<b>${esc(p.source_name || "?")}</b>`,
+      `page ${esc(p.page_number ?? "?")}`,
+      p.section_title ? esc(p.section_title) : null,
+      `score ${hit.score.toFixed(4)}`,
+    ].filter(Boolean).join(" | ");
+    html += `<div class="hit"><div class="meta">[${i + 1}] ${meta}</div>` +
+            `<div class="text">${esc(p.text || "")}</div></div>`;
+  });
+  html += "</div>";
+  $("results").innerHTML = html;
+}
+</script>
+</body>
+</html>
