@@ -36,6 +36,7 @@ def make_settings(**overrides) -> Settings:
         pdf_dir="pdfs",
         chunk_size=900,
         chunk_overlap=150,
+        min_chunk_chars=40,
         default_source_type="regulatory",
         default_document_version="v1.0",
     )

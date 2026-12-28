@@ -60,6 +60,7 @@ class Settings:
     pdf_dir: str
     chunk_size: int
     chunk_overlap: int
+    min_chunk_chars: int
     default_source_type: str
     default_document_version: str
 
@@ -100,6 +101,7 @@ def get_settings() -> Settings:
         pdf_dir=os.environ.get("PDF_DIR", "pdfs"),
         chunk_size=int(os.environ.get("CHUNK_SIZE", "900")),
         chunk_overlap=int(os.environ.get("CHUNK_OVERLAP", "150")),
+        min_chunk_chars=int(os.environ.get("CHUNK_MIN_CHARS", "40")),
         default_source_type=os.environ.get("DEFAULT_SOURCE_TYPE", "regulatory"),
         default_document_version=os.environ.get("DEFAULT_DOCUMENT_VERSION", "v1.0"),
     )
@@ -118,5 +120,6 @@ DISTANCE = "COSINE"
 PDF_DIR = _settings.pdf_dir
 CHUNK_SIZE = _settings.chunk_size
 CHUNK_OVERLAP = _settings.chunk_overlap
+MIN_CHUNK_CHARS = _settings.min_chunk_chars
 DEFAULT_SOURCE_TYPE = _settings.default_source_type
 DEFAULT_DOCUMENT_VERSION = _settings.default_document_version

@@ -80,18 +80,67 @@ def detect_section_title(raw_text: str) -> str | None:
     return None
 
 
+# Pages where pypdf extracts less than this many characters are considered
+# sparse (scanned/image-heavy) and get an OCR fallback attempt.
+OCR_MIN_TEXT_CHARS = 100
+
+
+def _ocr_page_text(pdf_path: Path, page_number: int) -> str | None:
+    """Optional OCR fallback for sparse pages.
+
+    Requires pypdfium2 + pytesseract (and the tesseract binary). Returns
+    None — i.e. keeps the pypdf text — when the OCR stack is unavailable
+    or fails, so ingestion never breaks over missing OCR tooling.
+    """
+    try:
+        import os
+        import shutil
+
+        import pypdfium2 as pdfium
+        import pytesseract
+    except ImportError:
+        return None
+    # pytesseract may not find tesseract.exe on PATH (fresh shells, services):
+    # fall back to the standard Windows install location.
+    if not shutil.which("tesseract"):
+        default = (Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+                   / "Tesseract-OCR" / "tesseract.exe")
+        if default.exists():
+            pytesseract.tesseract_cmd = str(default)
+    try:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        bitmap = doc[page_number - 1].render(scale=2.0)  # ~144 DPI
+        return pytesseract.image_to_string(bitmap.to_pil()).strip()
+    except Exception:
+        return None
+
+
 def extract_pages(pdf_path: Path) -> list[tuple[int, str, str | None]]:
-    """Return [(page_number, cleaned_text, section_title), ...] for pages with text."""
+    """Return [(page_number, cleaned_text, section_title), ...] for pages with text.
+
+    Sparse pages (little or no extractable text) fall back to OCR when the
+    OCR stack is available, so scanned PDFs still yield usable chunks.
+    """
     reader = PdfReader(str(pdf_path))
     pages = []
     for i, page in enumerate(reader.pages, start=1):
         raw = (page.extract_text() or "").strip()
+        if len(raw) < OCR_MIN_TEXT_CHARS:
+            ocr_text = _ocr_page_text(pdf_path, i)
+            if ocr_text and len(ocr_text) > len(raw):
+                raw = ocr_text
         if not raw:
             continue
         title = detect_section_title(raw)
         text = re.sub(r"\s+", " ", raw)
         pages.append((i, text, title))
     return pages
+
+
+def filter_chunks(chunks: list[str], min_chars: int = 40) -> list[str]:
+    """Drop near-empty chunks (page numbers, stray punctuation, ...) so they
+    don't pollute retrieval results."""
+    return [c for c in chunks if len(c.strip()) >= min_chars]
 
 
 def chunk_text(text: str) -> list[str]:
@@ -118,7 +167,7 @@ def embed_all(provider, records: list[dict]) -> list[list[float]]:
 
 
 def build_records(pdf_path: Path, file_hash: str, source_type: str,
-                  doc_version: str) -> list[dict]:
+                  doc_version: str, min_chunk_chars: int = 40) -> list[dict]:
     """Return [{'payload': {...}, 'point_id': str}, ...] for one PDF."""
     pages = extract_pages(pdf_path)
     if not pages:
@@ -129,7 +178,7 @@ def build_records(pdf_path: Path, file_hash: str, source_type: str,
     records = []
     chunk_index = 0
     for page_num, text, section in pages:
-        for chunk in chunk_text(text):
+        for chunk in filter_chunks(chunk_text(text), min_chunk_chars):
             payload = {
                 "chunk_id": str(uuid.uuid4()),
                 "source_id": file_hash,
@@ -228,7 +277,8 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
     all_records, all_hashes = [], {}
     for pdf_path, file_hash, status in to_ingest:
         print(f"  {status.upper()}: {pdf_path.name}")
-        records = build_records(pdf_path, file_hash, source_type, doc_version)
+        records = build_records(pdf_path, file_hash, source_type, doc_version,
+                                settings.min_chunk_chars)
         if records:
             all_records.extend(records)
             all_hashes[pdf_path.name] = (file_hash, len(records))

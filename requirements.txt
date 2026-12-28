@@ -3,3 +3,8 @@ pypdf>=5.0.0
 requests>=2.32.0
 python-dotenv>=1.0.0
 watchdog>=6.0.0
+# OCR fallback for sparse/scanned PDF pages (optional at runtime — the
+# pipeline degrades gracefully to pypdf text if these are missing):
+pypdfium2>=4.0.0
+pytesseract>=0.3.10
+pillow>=10.0.0
