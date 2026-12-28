@@ -128,7 +128,8 @@ def main() -> None:
 
     try:
         client = QdrantClient(url=settings.qdrant_url,
-                              api_key=settings.qdrant_api_key)
+                              api_key=settings.qdrant_api_key,
+                              timeout=30)
     except Exception as e:  # unexpected client construction failure
         sys.exit(f"Could not connect to Qdrant ({settings.qdrant_url}): {e}")
 

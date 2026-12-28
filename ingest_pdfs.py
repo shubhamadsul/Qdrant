@@ -190,6 +190,13 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
     if not pdf_dir.is_dir():
         raise FileNotFoundError(f"PDF directory not found: {pdf_dir}")
 
+    settings = get_settings()
+    try:
+        provider = build_embedding_provider(settings)
+    except ConfigError as e:
+        raise ConfigError(f"Embedding provider misconfigured: {e}") from e
+    collection = settings.collection
+
     # One case-insensitive glob; dedupe by resolved path (Windows-safe).
     pdf_files = sorted({p.resolve() for p in pdf_dir.glob("*.pdf")})
     if not pdf_files:
@@ -201,7 +208,10 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
     for pdf_path in pdf_files:
         file_hash = file_sha256(pdf_path)
         entry = manifest.get(pdf_path.name)
-        if entry and entry.get("sha256") == file_hash:
+        # Skip only if the file is unchanged AND was ingested with the same
+        # embedding model (a model change means a new collection => re-ingest).
+        if (entry and entry.get("sha256") == file_hash
+                and entry.get("embedding_model") == provider.model):
             skipped.append(pdf_path.name)
         else:
             to_ingest.append((pdf_path, file_hash, "replaced" if entry else "new"))
@@ -227,20 +237,14 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
         return {"ingested": 0, "skipped": skipped, "total_points": None,
                 "note": "no extractable text in any PDF"}
 
-    settings = get_settings()
-    try:
-        provider = build_embedding_provider(settings)
-    except ConfigError as e:
-        raise ConfigError(f"Embedding provider misconfigured: {e}") from e
-    collection = settings.collection
-
     print(f"Embedding with '{provider.model}' "
           f"(provider: {settings.embedding_provider})...")
     vectors = embed_all(provider, all_records)
     dim = len(vectors[0])  # dimension auto-detected from the model's output
     print(f"Model returns {dim}-dimensional vectors.")
 
-    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key,
+                          timeout=30)
     collections = [c.name for c in client.get_collections().collections]
     if collection not in collections:
         client.create_collection(
