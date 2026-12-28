@@ -1,14 +1,17 @@
-"""Semantic search over the ingested PDFs.
+"""Semantic search + RAG answers over the ingested PDFs.
 
 Usage:
     python search_pdfs.py "your query" [top_k]   # single query
     python search_pdfs.py                        # run all queries in queries.txt
     python search_pdfs.py --file my_queries.txt  # run queries from another file
 
-Query files: one query per line; blank lines and lines starting with # are
-ignored. Embeds each query with qwen3-embedding:0.6b via Ollama and runs a
-similarity search against the Qdrant collection, printing the top matches
-as Q&A blocks with source file, page, section, and chunk text.
+Pipeline: embed the query with the configured embedding provider, retrieve
+the top chunks from Qdrant, then ask the configured chat provider for a
+direct answer grounded in those chunks. Sources are always shown alongside
+the answer. Query files: one query per line; blank lines and lines starting
+with # are ignored.
+
+Providers and models come from environment variables / .env — see config.py.
 """
 
 import sys
@@ -17,59 +20,46 @@ from pathlib import Path
 import requests
 from qdrant_client import QdrantClient
 
-from config import (OLLAMA_URL, EMBED_MODEL, RAG_MODEL,
-                    QDRANT_URL, QDRANT_API_KEY, COLLECTION)
+from config import get_settings
+from providers import (ConfigError, build_chat_provider,
+                       build_embedding_provider)
 
 QUERIES_FILE = "queries.txt"
+RAG_TOP_K = 5  # chunks passed to the chat model for answer generation
 
 SYSTEM_PROMPT = (
     "You are a precise assistant. Answer the question using only the provided "
     "document chunks. If the chunks do not contain the answer, say: "
     "'The documents do not contain enough information to answer this.' "
+    "Do not guess or use outside knowledge. "
     "Cite sources briefly, e.g. (NEP_Final_English_0.pdf, page 7)."
 )
 
 
-def embed_query(text: str) -> list[float]:
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/embed",
-        json={"model": EMBED_MODEL, "input": [text]},
-        timeout=120,
-    )
-    resp.raise_for_status()
-    return resp.json()["embeddings"][0]
-
-
-def generate_answer(query: str, hits: list) -> str | None:
-    """RAG: synthesize a direct answer from the retrieved chunks."""
-    if not hits:
-        return None
+def build_rag_user_prompt(query: str, hits: list) -> str:
+    """Chunk context + question, sent to the chat provider."""
     context = "\n\n".join(
         f"[Chunk {i + 1}] ({h.payload.get('source_name', '?')}, "
         f"page {h.payload.get('page_number', '?')}): {h.payload.get('text', '')}"
         for i, h in enumerate(hits)
     )
+    return (f"Document chunks:\n\n{context}\n\nQuestion: {query}\n\n"
+            f"Answer concisely using only the chunks above.")
+
+
+def generate_answer(chat_provider, query: str, hits: list) -> str | None:
+    """RAG: synthesize a direct answer from the retrieved chunks.
+
+    Returns None (chunks-only output) if the chat provider fails — the
+    system prompt makes the model say so when the chunks lack the answer.
+    """
+    if not hits:
+        return None
     try:
-        resp = requests.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
-                "model": RAG_MODEL,
-                "stream": False,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content":
-                        f"Document chunks:\n\n{context}\n\n"
-                        f"Question: {query}\n\n"
-                        f"Answer concisely using only the chunks above."},
-                ],
-            },
-            timeout=300,
-        )
-        resp.raise_for_status()
-        return resp.json()["message"]["content"].strip()
+        return chat_provider.chat(SYSTEM_PROMPT, build_rag_user_prompt(query, hits))
     except requests.RequestException as e:
-        print(f"  (RAG answer skipped: {e} — is '{RAG_MODEL}' pulled? "
-              f"ollama pull {RAG_MODEL})")
+        print(f"  (RAG answer skipped: {e} — is '{chat_provider.model}' "
+              f"available? Check CHAT_* settings in .env)")
         return None
 
 
@@ -82,19 +72,21 @@ def load_queries(path: Path) -> list[str]:
     return queries
 
 
-def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
+def search(client: QdrantClient, embed_provider, chat_provider,
+           query: str, collection: str, top_k: int = RAG_TOP_K) -> None:
     """Run one query and print the result as a Q&A block."""
     print("\n" + "=" * 70)
     print(f"Q: {query}")
     print("-" * 70)
 
     try:
-        vector = embed_query(query)
+        vector = embed_provider.embed([query])[0]
     except requests.RequestException as e:
-        sys.exit(f"Ollama embedding failed ({OLLAMA_URL}): {e}")
+        sys.exit(f"Embedding failed ({embed_provider.model}): {e}\n"
+                 f"Check EMBEDDING_* settings in .env")
 
     hits = client.query_points(
-        collection_name=COLLECTION,
+        collection_name=collection,
         query=vector,
         limit=top_k,
     ).points
@@ -104,7 +96,7 @@ def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
         return
 
     # RAG: direct answer synthesized from the retrieved chunks.
-    answer = generate_answer(query, hits)
+    answer = generate_answer(chat_provider, query, hits)
     if answer:
         print(f"\nA: {answer}")
         print("\nSupporting chunks:")
@@ -126,11 +118,23 @@ def search(client: QdrantClient, query: str, top_k: int = 5) -> None:
 
 def main() -> None:
     args = sys.argv[1:]
+    settings = get_settings()
 
     try:
-        client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+        embed_provider = build_embedding_provider(settings)
+        chat_provider = build_chat_provider(settings)
+    except ConfigError as e:
+        sys.exit(str(e))
+
+    try:
+        client = QdrantClient(url=settings.qdrant_url,
+                              api_key=settings.qdrant_api_key)
     except Exception as e:  # unexpected client construction failure
-        sys.exit(f"Could not connect to Qdrant ({QDRANT_URL}): {e}")
+        sys.exit(f"Could not connect to Qdrant ({settings.qdrant_url}): {e}")
+
+    print(f"Embedding: {settings.embedding_provider}/{embed_provider.model} | "
+          f"Chat: {settings.chat_provider}/{chat_provider.model} | "
+          f"Collection: {settings.collection}")
 
     if args and args[0] == "--file":
         if len(args) < 2:
@@ -138,16 +142,18 @@ def main() -> None:
         path = Path(args[1])
         if not path.is_file():
             sys.exit(f"Query file not found: {path}")
-        top_k = int(args[2]) if len(args) > 2 else 5
+        top_k = int(args[2]) if len(args) > 2 else RAG_TOP_K
         queries = load_queries(path)
         if not queries:
             sys.exit(f"No queries found in {path}")
         for q in queries:
-            search(client, q, top_k)
+            search(client, embed_provider, chat_provider, q,
+                   settings.collection, top_k)
     elif args:
         query = args[0]
-        top_k = int(args[1]) if len(args) > 1 else 5
-        search(client, query, top_k)
+        top_k = int(args[1]) if len(args) > 1 else RAG_TOP_K
+        search(client, embed_provider, chat_provider, query,
+               settings.collection, top_k)
     else:
         path = Path(QUERIES_FILE)
         if not path.is_file():
@@ -161,7 +167,7 @@ def main() -> None:
             sys.exit(f"No queries found in {path} (add one query per line).")
         print(f"Running {len(queries)} queries from {path}")
         for q in queries:
-            search(client, q)
+            search(client, embed_provider, chat_provider, q, settings.collection)
 
 
 if __name__ == "__main__":

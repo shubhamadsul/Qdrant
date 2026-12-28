@@ -1,0 +1,23 @@
+# Secrets and machine-local state — never baked into the image
+.env
+ingestion_manifest.json
+qdrant_storage_backup.tar.gz
+
+# User data — mounted at runtime instead
+pdfs/
+
+# Caches and local tooling
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.claude/
+
+# Docs and orchestration that the image doesn't need at runtime
+README.md
+docs/
+docker-compose.yml
+Dockerfile
+.dockerignore
+.git/
+.gitignore

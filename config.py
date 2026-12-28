@@ -1,32 +1,122 @@
 """Shared configuration for the PDF -> Qdrant pipeline.
 
-Every value can be overridden with an environment variable or via a .env
-file in the project root (handy when moving to a VM: set OLLAMA_URL /
-QDRANT_URL / QDRANT_API_KEY there, no code changes needed).
+Everything is configured through environment variables (or a .env file in
+the project root) — switching model providers needs no code changes.
+
+Embeddings:
+    EMBEDDING_PROVIDER  local | api          (default: local)
+    EMBEDDING_BASE_URL  Ollama or API root   (default: http://localhost:11434)
+    EMBEDDING_API_KEY   optional bearer key for 'api' providers
+    EMBEDDING_MODEL     model identifier     (default: qwen3-embedding:0.6b)
+
+Chat (RAG answers):
+    CHAT_PROVIDER       local | api          (default: local)
+    CHAT_BASE_URL       Ollama or API root   (default: http://localhost:11434)
+    CHAT_API_KEY        optional bearer key for 'api' providers
+    CHAT_MODEL          model identifier     (default: qwen3:0.6b)
+
+Qdrant:
+    QDRANT_URL          (default: http://localhost:6333)
+    QDRANT_API_KEY      optional
+    QDRANT_COLLECTION   optional override; by default one collection per
+                        embedding model, named pdfs_<model-slug>
+
+Legacy fallbacks (still honored if the new names are unset):
+    OLLAMA_URL -> both base URLs, EMBED_MODEL -> EMBEDDING_MODEL,
+    RAG_MODEL -> CHAT_MODEL.
 """
 
 import os
+import re
+from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
 load_dotenv()  # reads .env from the project root, if present
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-EMBED_MODEL = os.environ.get("EMBED_MODEL", "qwen3-embedding:0.6b")
-RAG_MODEL = os.environ.get("RAG_MODEL", "qwen3:0.6b")  # chat model for RAG answers
 
-QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
-QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None  # None = no auth
-COLLECTION = os.environ.get("QDRANT_COLLECTION", "pdfs")
+def _slug(model: str) -> str:
+    """Filesystem/collection-safe form of a model id, e.g. 'qwen3:0.6b'."""
+    return re.sub(r"[^0-9a-zA-Z]+", "_", model).strip("_").lower()
 
+
+@dataclass(frozen=True)
+class Settings:
+    # embeddings
+    embedding_provider: str
+    embedding_base_url: str
+    embedding_api_key: str | None
+    embedding_model: str
+    # chat
+    chat_provider: str
+    chat_base_url: str
+    chat_api_key: str | None
+    chat_model: str
+    # qdrant
+    qdrant_url: str
+    qdrant_api_key: str | None
+    collection: str
+    # pipeline knobs
+    pdf_dir: str
+    chunk_size: int
+    chunk_overlap: int
+    default_source_type: str
+    default_document_version: str
+
+
+def get_settings() -> Settings:
+    """Read configuration from the environment. Called per run so tests
+    (and .env edits) take effect without reloading modules."""
+    legacy_ollama = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+
+    embedding_model = (os.environ.get("EMBEDDING_MODEL")
+                       or os.environ.get("EMBED_MODEL")
+                       or "qwen3-embedding:0.6b")
+    chat_model = (os.environ.get("CHAT_MODEL")
+                  or os.environ.get("RAG_MODEL")
+                  or "qwen3:0.6b")
+
+    collection = os.environ.get("QDRANT_COLLECTION") or f"pdfs_{_slug(embedding_model)}"
+
+    return Settings(
+        embedding_provider=os.environ.get("EMBEDDING_PROVIDER", "local").lower(),
+        embedding_base_url=os.environ.get("EMBEDDING_BASE_URL")
+                          or os.environ.get("EMBEDDING_URL")
+                          or legacy_ollama,
+        embedding_api_key=os.environ.get("EMBEDDING_API_KEY") or None,
+        embedding_model=embedding_model,
+
+        chat_provider=os.environ.get("CHAT_PROVIDER", "local").lower(),
+        chat_base_url=os.environ.get("CHAT_BASE_URL")
+                      or os.environ.get("CHAT_URL")
+                      or legacy_ollama,
+        chat_api_key=os.environ.get("CHAT_API_KEY") or None,
+        chat_model=chat_model,
+
+        qdrant_url=os.environ.get("QDRANT_URL", "http://localhost:6333"),
+        qdrant_api_key=os.environ.get("QDRANT_API_KEY") or None,
+        collection=collection,
+
+        pdf_dir=os.environ.get("PDF_DIR", "pdfs"),
+        chunk_size=int(os.environ.get("CHUNK_SIZE", "900")),
+        chunk_overlap=int(os.environ.get("CHUNK_OVERLAP", "150")),
+        default_source_type=os.environ.get("DEFAULT_SOURCE_TYPE", "regulatory"),
+        default_document_version=os.environ.get("DEFAULT_DOCUMENT_VERSION", "v1.0"),
+    )
+
+
+# --- module-level constants kept for backwards compatibility ---
+_settings = get_settings()
+
+OLLAMA_URL = _settings.embedding_base_url
+EMBED_MODEL = _settings.embedding_model
+RAG_MODEL = _settings.chat_model
+QDRANT_URL = _settings.qdrant_url
+QDRANT_API_KEY = _settings.qdrant_api_key
+COLLECTION = _settings.collection
 DISTANCE = "COSINE"
-
-PDF_DIR = "pdfs"
-
-CHUNK_SIZE = 900      # characters per chunk
-CHUNK_OVERLAP = 150   # characters of overlap between consecutive chunks
-
-# Chunk schema defaults (override per run via CLI flags on ingest_pdfs.py)
-DEFAULT_SOURCE_TYPE = "regulatory"   # regulatory | research_paper | transcript
-                                     # | spreadsheet | webinar
-DEFAULT_DOCUMENT_VERSION = "v1.0"
+PDF_DIR = _settings.pdf_dir
+CHUNK_SIZE = _settings.chunk_size
+CHUNK_OVERLAP = _settings.chunk_overlap
+DEFAULT_SOURCE_TYPE = _settings.default_source_type
+DEFAULT_DOCUMENT_VERSION = _settings.default_document_version

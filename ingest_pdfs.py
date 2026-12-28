@@ -37,10 +37,10 @@ from qdrant_client.models import (
 )
 
 from config import (
-    OLLAMA_URL, EMBED_MODEL, QDRANT_URL, QDRANT_API_KEY, COLLECTION,
-    DISTANCE, PDF_DIR, CHUNK_SIZE, CHUNK_OVERLAP,
+    get_settings, DISTANCE, PDF_DIR, CHUNK_SIZE, CHUNK_OVERLAP,
     DEFAULT_SOURCE_TYPE, DEFAULT_DOCUMENT_VERSION,
 )
+from providers import ConfigError, build_embedding_provider
 
 NAMESPACE = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")  # DNS namespace
 BATCH_SIZE = 16
@@ -107,21 +107,12 @@ def chunk_text(text: str) -> list[str]:
     return chunks
 
 
-def embed(texts: list[str]) -> list[list[float]]:
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/embed",
-        json={"model": EMBED_MODEL, "input": texts},
-        timeout=300,
-    )
-    resp.raise_for_status()
-    return resp.json()["embeddings"]
-
-
-def embed_all(records: list[dict]) -> list[list[float]]:
+def embed_all(provider, records: list[dict]) -> list[list[float]]:
+    """Embed every chunk through the configured provider, in batches."""
     vectors = []
     for i in range(0, len(records), BATCH_SIZE):
         batch = [r["payload"]["text"] for r in records[i:i + BATCH_SIZE]]
-        vectors.extend(embed(batch))
+        vectors.extend(provider.embed(batch))
         print(f"  embedded {min(i + BATCH_SIZE, len(records))}/{len(records)} chunks")
     return vectors
 
@@ -162,9 +153,22 @@ def build_records(pdf_path: Path, file_hash: str, source_type: str,
     return records
 
 
-def delete_file_points(client: QdrantClient, source_name: str) -> None:
+def check_dimension(existing_size: int, detected: int, collection: str,
+                    model: str) -> None:
+    """Fail with a clear re-indexing message when dimensions disagree."""
+    if existing_size != detected:
+        raise ValueError(
+            f"Collection '{collection}' has vectors of size {existing_size}, "
+            f"but embedding model '{model}' returns {detected}-dimensional "
+            f"vectors.\nChanging the embedding model requires re-indexing: "
+            f"delete the collection (DELETE /collections/{collection} or the "
+            f"Qdrant UI) and re-run ingest_pdfs.py."
+        )
+
+
+def delete_file_points(client: QdrantClient, collection: str, source_name: str) -> None:
     client.delete(
-        collection_name=COLLECTION,
+        collection_name=collection,
         points_selector=FilterSelector(filter=Filter(must=[
             FieldCondition(key="source_name", match=MatchValue(value=source_name)),
         ])),
@@ -223,38 +227,42 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
         return {"ingested": 0, "skipped": skipped, "total_points": None,
                 "note": "no extractable text in any PDF"}
 
-    print(f"Embedding with {EMBED_MODEL} via Ollama...")
-    vectors = embed_all(all_records)
-    dim = len(vectors[0])
+    settings = get_settings()
+    try:
+        provider = build_embedding_provider(settings)
+    except ConfigError as e:
+        raise ConfigError(f"Embedding provider misconfigured: {e}") from e
+    collection = settings.collection
+
+    print(f"Embedding with '{provider.model}' "
+          f"(provider: {settings.embedding_provider})...")
+    vectors = embed_all(provider, all_records)
+    dim = len(vectors[0])  # dimension auto-detected from the model's output
     print(f"Model returns {dim}-dimensional vectors.")
 
-    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
     collections = [c.name for c in client.get_collections().collections]
-    if COLLECTION not in collections:
+    if collection not in collections:
         client.create_collection(
-            collection_name=COLLECTION,
+            collection_name=collection,
             vectors_config=VectorParams(size=dim, distance=Distance[DISTANCE]),
         )
-        print(f"Created collection '{COLLECTION}' (size={dim}, distance={DISTANCE})")
+        print(f"Created collection '{collection}' (size={dim}, distance={DISTANCE})")
     else:
-        info = client.get_collection(COLLECTION)
-        if info.config.params.vectors.size != dim:
-            raise ValueError(
-                f"Collection '{COLLECTION}' has vectors of size "
-                f"{info.config.params.vectors.size}, but the model returns {dim}. "
-                f"Delete the collection or use a consistent model."
-            )
+        info = client.get_collection(collection)
+        check_dimension(info.config.params.vectors.size, dim,
+                        collection, provider.model)
 
     # Replace chunks for changed files, keep everything else untouched.
     for pdf_path, file_hash, status in to_ingest:
         if status == "replaced":
-            delete_file_points(client, pdf_path.name)
+            delete_file_points(client, collection, pdf_path.name)
 
     points = [
         PointStruct(id=r["point_id"], vector=v, payload=r["payload"])
         for r, v in zip(all_records, vectors)
     ]
-    client.upsert(collection_name=COLLECTION, points=points)
+    client.upsert(collection_name=collection, points=points)
 
     today = date.today().isoformat()
     for name, (file_hash, n_chunks) in all_hashes.items():
@@ -264,10 +272,11 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
             "chunks": n_chunks,
             "source_type": source_type,
             "document_version": doc_version,
+            "embedding_model": provider.model,
         }
     save_manifest(manifest)
 
-    count = client.count(COLLECTION).count
+    count = client.count(collection).count
     print(f"Ingested {len(points)} new chunks; collection now holds {count} points.")
     return {"ingested": len(points), "skipped": skipped, "total_points": count}
 
@@ -284,9 +293,12 @@ def main() -> None:
         ingest(args.pdf_dir, args.source_type, args.document_version)
     except FileNotFoundError as e:
         sys.exit(str(e))
+    except ConfigError as e:
+        sys.exit(str(e))
     except requests.RequestException as e:
         sys.exit(f"Service call failed: {e}\n"
-                 f"Is Ollama ({OLLAMA_URL}) and Qdrant ({QDRANT_URL}) running?")
+                 f"Is the model server and Qdrant running, and are the "
+                 f"URLs/API keys in .env correct?")
     except ValueError as e:
         sys.exit(str(e))
 

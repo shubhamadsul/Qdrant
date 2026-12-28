@@ -80,19 +80,85 @@ python search_pdfs.py "your question"
    `null` and Ollama/Qdrant reject it.) The Ollama/Qdrant URLs, model, and
    API key are editable at the top and remembered between visits.
 
-## Configuration
+## Configuration — model providers
 
-`config.py` reads environment variables (also loaded from `.env` via
-python-dotenv):
+Embeddings and chat (RAG answers) are configured **independently**, each as
+either:
+
+- **`local`** — Ollama (the runtime the code uses by default): a model
+  pulled with `ollama pull <model>`
+- **`api`** — any OpenAI-compatible REST API (OpenAI, OpenRouter, Together,
+  vLLM, LM Studio, ...): `/v1/embeddings` and `/v1/chat/completions` with a
+  bearer key
+
+Everything is set through environment variables / `.env` (see
+`.env.example`) — switching models or providers needs **no code changes**.
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama server address |
-| `EMBED_MODEL` | `qwen3-embedding:0.6b` | Embedding model tag |
-| `RAG_MODEL` | `qwen3:0.6b` | Chat model that writes the answer |
+| `EMBEDDING_PROVIDER` | `local` | `local` (Ollama) or `api` (OpenAI-compatible) |
+| `EMBEDDING_BASE_URL` | `http://localhost:11434` | Model server / API root |
+| `EMBEDDING_API_KEY` | *(none)* | Bearer key for `api` providers |
+| `EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Embedding model id |
+| `CHAT_PROVIDER` | `local` | `local` or `api` |
+| `CHAT_BASE_URL` | `http://localhost:11434` | Model server / API root |
+| `CHAT_API_KEY` | *(none)* | Bearer key for `api` providers |
+| `CHAT_MODEL` | `qwen3:0.6b` | Chat model for RAG answers |
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant server address |
-| `QDRANT_API_KEY` | *(none)* | Only needed if you enable Qdrant API-key auth |
-| `QDRANT_COLLECTION` | `pdfs` | Collection name |
+| `QDRANT_API_KEY` | *(none)* | Only if your Qdrant has auth enabled |
+| `QDRANT_COLLECTION` | `pdfs_<model-slug>` | One collection per embedding model |
+
+Legacy names still work if the new ones are unset: `OLLAMA_URL`,
+`EMBED_MODEL`, `RAG_MODEL`.
+
+**Changing the embedding model requires re-indexing.** The vector dimension
+is auto-detected from the model's output, and each embedding model gets its
+own Qdrant collection (default `pdfs_<model-slug>`, e.g.
+`pdfs_qwen3_embedding_0_6b`). If an existing collection's vector size
+doesn't match the model, ingestion fails with a clear "re-index" error:
+delete the collection and run `ingest_pdfs.py` again.
+
+### Example: API mode
+
+```dotenv
+EMBEDDING_PROVIDER=api
+EMBEDDING_BASE_URL=https://api.openai.com
+EMBEDDING_API_KEY=sk-...
+EMBEDDING_MODEL=text-embedding-3-small
+CHAT_PROVIDER=api
+CHAT_BASE_URL=https://api.openai.com
+CHAT_API_KEY=sk-...
+CHAT_MODEL=gpt-4o-mini
+```
+
+## Docker
+
+One deployable application image — Qdrant runs **externally** (configured
+with `QDRANT_URL` / `QDRANT_API_KEY`); no model weights or secrets are baked
+in. Slim base, non-root user, `.dockerignore` excludes `.env`, `pdfs/`, and
+caches.
+
+```bash
+docker build -t pdf-rag .
+
+# Run as a service: watches a mounted pdfs/ folder and auto-ingests
+docker run -d --name pdf-rag \
+  -e QDRANT_URL=http://host.docker.internal:6333 \
+  -e EMBEDDING_BASE_URL=http://host.docker.internal:11434 \
+  -e CHAT_BASE_URL=http://host.docker.internal:11434 \
+  -v ./pdfs:/app/pdfs \
+  pdf-rag
+```
+
+One-off commands (same image):
+
+```bash
+docker run --rm -e QDRANT_URL=... -v ./pdfs:/app/pdfs pdf-rag python ingest_pdfs.py
+docker run --rm -e QDRANT_URL=... -v ./pdfs:/app/pdfs pdf-rag python search_pdfs.py "your query"
+```
+
+API mode: pass `-e EMBEDDING_PROVIDER=api -e EMBEDDING_API_KEY=... -e
+CHAT_PROVIDER=api -e CHAT_API_KEY=...`, or `--env-file .env`.
 
 ## Incremental ingestion
 
@@ -134,15 +200,21 @@ source types are introduced.
 
 ```
 .
-├── config.py            # URLs, model, collection, chunking, schema defaults
+├── config.py            # env-var driven settings (providers, Qdrant, chunking)
+├── providers.py         # local (Ollama) + api (OpenAI-compatible) providers
 ├── ingest_pdfs.py       # extract → chunk → embed → upsert (incremental)
 ├── watch_pdfs.py        # auto-triggers ingestion when PDFs are added
-├── search_pdfs.py       # CLI search with Q&A output
+├── search_pdfs.py       # CLI search with RAG answers + Q&A output
 ├── ui.html              # browser search UI (serve over HTTP)
 ├── queries.txt          # saved queries, one per line
-├── requirements.txt     # Python dependencies
-├── docker-compose.yml   # Qdrant service (pinned image, API key, volume)
-├── .env.example         # template for QDRANT_API_KEY
+├── requirements.txt     # runtime dependencies
+├── requirements-dev.txt # + pytest
+├── Dockerfile           # single deployable app image (Qdrant external)
+├── .dockerignore
+├── docker-compose.yml   # Qdrant service (pinned image, volume)
+├── .env.example         # template for all providers/Qdrant settings
+├── tests/
+│   └── test_providers.py
 ├── docs/
 │   └── MIGRATION_TO_VM.md
 └── pdfs/                # your documents
