@@ -36,18 +36,28 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_rag_user_prompt(query: str, hits: list) -> str:
-    """Chunk context + question, sent to the chat provider."""
+def build_rag_user_prompt(query: str, hits: list,
+                          graph_context: dict | None = None) -> str:
+    """Chunk context (+ optional graph neighbours) + question for the chat
+    provider."""
     context = "\n\n".join(
         f"[Chunk {i + 1}] ({h.payload.get('source_name', '?')}, "
         f"page {h.payload.get('page_number', '?')}): {h.payload.get('text', '')}"
         for i, h in enumerate(hits)
     )
+    if graph_context:
+        related = "\n".join(
+            f"  - {line}" for lines in graph_context.values() for line in lines
+        )
+        if related:
+            context += (f"\n\nRelated chunks from the knowledge graph:\n"
+                        f"{related}")
     return (f"Document chunks:\n\n{context}\n\nQuestion: {query}\n\n"
             f"Answer concisely using only the chunks above.")
 
 
-def generate_answer(chat_provider, query: str, hits: list) -> str | None:
+def generate_answer(chat_provider, query: str, hits: list,
+                    graph_context: dict | None = None) -> str | None:
     """RAG: synthesize a direct answer from the retrieved chunks.
 
     Returns None (chunks-only output) if the chat provider fails — the
@@ -56,7 +66,8 @@ def generate_answer(chat_provider, query: str, hits: list) -> str | None:
     if not hits:
         return None
     try:
-        return chat_provider.chat(SYSTEM_PROMPT, build_rag_user_prompt(query, hits))
+        return chat_provider.chat(
+            SYSTEM_PROMPT, build_rag_user_prompt(query, hits, graph_context))
     except requests.RequestException as e:
         print(f"  (RAG answer skipped: {e} — is '{chat_provider.model}' "
               f"available? Check CHAT_* settings in .env)")
@@ -72,31 +83,63 @@ def load_queries(path: Path) -> list[str]:
     return queries
 
 
-def search(client: QdrantClient, embed_provider, chat_provider,
-           query: str, collection: str, top_k: int = RAG_TOP_K) -> None:
-    """Run one query and print the result as a Q&A block."""
-    print("\n" + "=" * 70)
-    print(f"Q: {query}")
-    print("-" * 70)
+def retrieve(client: QdrantClient, embed_provider, query: str,
+             collection: str, top_k: int, retriever=None) -> list:
+    """Retrieve top chunks.
 
+    With a QdrantNeo4jRetriever (graph layer enabled) each hit is joined
+    with its Neo4j node; on any graph failure we fall back to plain Qdrant
+    vector search so answers never depend on Neo4j being up.
+    """
     try:
         vector = embed_provider.embed([query])[0]
     except requests.RequestException as e:
         sys.exit(f"Embedding failed ({embed_provider.model}): {e}\n"
                  f"Check EMBEDDING_* settings in .env")
 
-    hits = client.query_points(
+    if retriever is not None:
+        try:
+            from graphrag import GraphHit
+            result = retriever.search(query_vector=vector, top_k=top_k)
+            items = getattr(result, "items", result)  # RetrieverResult or list
+            return [GraphHit(item) for item in items]
+        except Exception as e:
+            print(f"  (graph retrieval failed: {e} — falling back to vector search)")
+
+    return client.query_points(
         collection_name=collection,
         query=vector,
         limit=top_k,
     ).points
 
+
+def search(client: QdrantClient, embed_provider, chat_provider,
+           query: str, collection: str, top_k: int = RAG_TOP_K,
+           retriever=None, driver=None) -> None:
+    """Run one query and print the result as a Q&A block."""
+    print("\n" + "=" * 70)
+    print(f"Q: {query}")
+    print("-" * 70)
+
+    hits = retrieve(client, embed_provider, query, collection, top_k,
+                    retriever=retriever)
+
     if not hits:
         print("A: No results (is the collection populated? run ingest_pdfs.py first).")
         return
 
+    # Optional graph context: neighbour chunks of the same documents.
+    graph_context = None
+    if driver is not None:
+        from graphrag import expand_neighbours
+        ids = [h.payload.get("neo4j_id") or str(getattr(h, "id", ""))
+               for h in hits]
+        ids = [i for i in ids if i]
+        if ids:
+            graph_context = expand_neighbours(driver, ids) or None
+
     # RAG: direct answer synthesized from the retrieved chunks.
-    answer = generate_answer(chat_provider, query, hits)
+    answer = generate_answer(chat_provider, query, hits, graph_context)
     if answer:
         print(f"\nA: {answer}")
         print("\nSupporting chunks:")
@@ -137,6 +180,21 @@ def main() -> None:
           f"Chat: {settings.chat_provider}/{chat_provider.model} | "
           f"Collection: {settings.collection}")
 
+    # Optional Neo4j graph layer (GRAPH_ENABLED=true): QdrantNeo4jRetriever
+    # joins vector hits with graph nodes. Failures fall back to vector search.
+    retriever = driver = None
+    if settings.graph_enabled:
+        try:
+            import graphrag
+            driver = graphrag.open_driver(settings)
+            retriever = graphrag.build_retriever(settings, driver=driver,
+                                                 client=client)
+            print(f"GraphRAG: enabled ({settings.neo4j_url})")
+        except Exception as e:
+            print(f"WARNING: Neo4j graph layer unavailable ({e}) — "
+                  f"using plain vector search. Check NEO4J_* settings in .env.")
+            retriever = driver = None
+
     if args and args[0] == "--file":
         if len(args) < 2:
             sys.exit("Usage: python search_pdfs.py --file <queries_file> [top_k]")
@@ -149,12 +207,14 @@ def main() -> None:
             sys.exit(f"No queries found in {path}")
         for q in queries:
             search(client, embed_provider, chat_provider, q,
-                   settings.collection, top_k)
+                   settings.collection, top_k, retriever=retriever,
+                   driver=driver)
     elif args:
         query = args[0]
         top_k = int(args[1]) if len(args) > 1 else RAG_TOP_K
         search(client, embed_provider, chat_provider, query,
-               settings.collection, top_k)
+               settings.collection, top_k, retriever=retriever,
+               driver=driver)
     else:
         path = Path(QUERIES_FILE)
         if not path.is_file():
@@ -168,7 +228,8 @@ def main() -> None:
             sys.exit(f"No queries found in {path} (add one query per line).")
         print(f"Running {len(queries)} queries from {path}")
         for q in queries:
-            search(client, embed_provider, chat_provider, q, settings.collection)
+            search(client, embed_provider, chat_provider, q, settings.collection,
+                   retriever=retriever, driver=driver)
 
 
 if __name__ == "__main__":

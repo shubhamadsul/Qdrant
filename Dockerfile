@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Application code (see .dockerignore for what is excluded)
 COPY config.py providers.py ingest_pdfs.py search_pdfs.py watch_pdfs.py \
-     ui.html queries.txt ./
+     graphrag.py ui.html queries.txt ./
 COPY tests ./tests
 
 USER appuser

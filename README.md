@@ -14,6 +14,10 @@ Search from the command line, a query file, or a browser UI.
 - **RAG answers** — a local chat model (`qwen3:0.6b`, configurable via
   `RAG_MODEL` / the UI's "Answer model" field) synthesizes a direct answer
   from the retrieved chunks; the chunks are shown alongside as evidence.
+- **Neo4j GraphRAG (optional)** — when `GRAPH_ENABLED=true`, a knowledge
+  graph (`Chunk` + `SourceDocument` nodes) is kept in Neo4j and retrieval
+  joins vector hits with graph nodes via `QdrantNeo4jRetriever`. Everything
+  works without it.
 
 ## Quick start
 
@@ -131,6 +135,52 @@ CHAT_API_KEY=sk-...
 CHAT_MODEL=gpt-4o-mini
 ```
 
+## Neo4j GraphRAG (optional layer)
+
+Off by default. Enable in `.env`:
+
+```dotenv
+GRAPH_ENABLED=true
+NEO4J_URL=neo4j://localhost:7687
+NEO4J_USER=neo4j
+NEO4J_PASSWORD=password
+```
+
+Quick Neo4j (either way):
+
+```bash
+docker compose --profile graph up -d     # uses the neo4j service in docker-compose.yml
+# or standalone:
+docker run -d --name neo4j-rag -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/password neo4j:5
+```
+
+Note: a local Neo4j requires the admin username `neo4j` (set `NEO4J_USER=neo4j`
+in `.env`); a hosted instance (e.g. AuraDB) may use a different username —
+then point `NEO4J_URL` at it instead.
+
+How it works:
+
+- **Ingest** — every Qdrant point payload carries `neo4j_id` (equal to the
+  point id). After the Qdrant upsert, `ingest_pdfs.py` also writes a
+  `SourceDocument` node per PDF and a `Chunk` node per chunk (joined by
+  `FROM_DOCUMENT`) to Neo4j. A Neo4j failure is a warning only — ingestion
+  succeeds with the vector store alone.
+- **Search** — with the layer enabled, `search_pdfs.py` retrieves through
+  `QdrantNeo4jRetriever` (the neo4j-graphrag pattern:
+  `id_property_external="neo4j_id"`, `id_property_neo4j="id"`), so each hit
+  carries its graph node, and neighbouring chunks of the same document are
+  added to the RAG prompt as graph context. Any graph failure falls back to
+  plain vector search.
+- **Backfill** — for a collection ingested before `neo4j_id` existed, run
+  `python graphrag.py [collection]` once: it adds the join key to existing
+  points and builds the full graph.
+
+```bash
+python graphrag.py                      # sync/backfill the default collection
+python search_pdfs.py "your question"   # now with graph context
+```
+
 ## Docker
 
 One deployable application image — Qdrant runs **externally** (configured
@@ -192,6 +242,12 @@ Document (PDF) extensions:
 | `section_title` | `"Skill Requirements"` (heuristic from first short line) |
 | `document_version` | `"v1.0"` |
 
+Graph join key (used when `GRAPH_ENABLED=true`):
+
+| Field | Example |
+|---|---|
+| `neo4j_id` | `"a1b2c3d4-..."` (same value as the Qdrant point id; matches the Neo4j node `id`) |
+
 Defaults for `--source-type` and `--document-version` live in `config.py`.
 Audio/video and spreadsheet extensions can be added the same way when those
 source types are introduced.
@@ -200,11 +256,12 @@ source types are introduced.
 
 ```
 .
-├── config.py            # env-var driven settings (providers, Qdrant, chunking)
+├── config.py            # env-var driven settings (providers, Qdrant, graph, chunking)
 ├── providers.py         # local (Ollama) + api (OpenAI-compatible) providers
 ├── ingest_pdfs.py       # extract → chunk → embed → upsert (incremental)
 ├── watch_pdfs.py        # auto-triggers ingestion when PDFs are added
 ├── search_pdfs.py       # CLI search with RAG answers + Q&A output
+├── graphrag.py          # optional Neo4j graph layer (nodes + retriever join)
 ├── ui.html              # browser search UI (serve over HTTP)
 ├── queries.txt          # saved queries, one per line
 ├── requirements.txt     # runtime dependencies
@@ -214,7 +271,9 @@ source types are introduced.
 ├── docker-compose.yml   # Qdrant service (pinned image, volume)
 ├── .env.example         # template for all providers/Qdrant settings
 ├── tests/
-│   └── test_providers.py
+│   ├── test_providers.py
+│   ├── test_chunking.py
+│   └── test_graphrag.py
 ├── docs/
 │   └── MIGRATION_TO_VM.md
 └── pdfs/                # your documents

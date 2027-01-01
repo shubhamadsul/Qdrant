@@ -21,6 +21,12 @@ Qdrant:
     QDRANT_COLLECTION   optional override; by default one collection per
                         embedding model, named pdfs_<model-slug>
 
+Neo4j GraphRAG (optional layer, off by default):
+    GRAPH_ENABLED       true | false (default: false)
+    NEO4J_URL           (default: neo4j://localhost:7687)
+    NEO4J_USER          (default: neo4j)
+    NEO4J_PASSWORD      (default: password)
+
 Legacy fallbacks (still honored if the new names are unset):
     OLLAMA_URL -> both base URLs, EMBED_MODEL -> EMBEDDING_MODEL,
     RAG_MODEL -> CHAT_MODEL.
@@ -56,6 +62,11 @@ class Settings:
     qdrant_url: str
     qdrant_api_key: str | None
     collection: str
+    # neo4j graphrag (optional)
+    graph_enabled: bool
+    neo4j_url: str
+    neo4j_user: str
+    neo4j_password: str
     # pipeline knobs
     pdf_dir: str
     chunk_size: int
@@ -98,6 +109,12 @@ def get_settings() -> Settings:
         qdrant_api_key=os.environ.get("QDRANT_API_KEY") or None,
         collection=collection,
 
+        graph_enabled=os.environ.get("GRAPH_ENABLED", "false").strip().lower()
+                      in ("1", "true", "yes", "on"),
+        neo4j_url=os.environ.get("NEO4J_URL", "neo4j://localhost:7687"),
+        neo4j_user=os.environ.get("NEO4J_USER", "neo4j"),
+        neo4j_password=os.environ.get("NEO4J_PASSWORD", "password"),
+
         pdf_dir=os.environ.get("PDF_DIR", "pdfs"),
         chunk_size=int(os.environ.get("CHUNK_SIZE", "900")),
         chunk_overlap=int(os.environ.get("CHUNK_OVERLAP", "150")),
@@ -117,6 +134,10 @@ QDRANT_URL = _settings.qdrant_url
 QDRANT_API_KEY = _settings.qdrant_api_key
 COLLECTION = _settings.collection
 DISTANCE = "COSINE"
+GRAPH_ENABLED = _settings.graph_enabled
+NEO4J_URL = _settings.neo4j_url
+NEO4J_USER = _settings.neo4j_user
+NEO4J_PASSWORD = _settings.neo4j_password
 PDF_DIR = _settings.pdf_dir
 CHUNK_SIZE = _settings.chunk_size
 CHUNK_OVERLAP = _settings.chunk_overlap

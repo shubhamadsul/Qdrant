@@ -8,3 +8,7 @@ watchdog>=6.0.0
 pypdfium2>=4.0.0
 pytesseract>=0.3.10
 pillow>=10.0.0
+# Neo4j GraphRAG layer (optional — only used when GRAPH_ENABLED=true;
+# the pipeline works without these if Neo4j is not installed):
+neo4j>=5.0.0
+neo4j-graphrag>=1.6.0

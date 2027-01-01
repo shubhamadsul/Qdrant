@@ -1,5 +1,6 @@
-# Qdrant for the PDF vector store.
+# Qdrant (+ optional Neo4j) for the PDF vector store.
 # Local host and future VM alike:  docker compose up -d
+# With the graph layer:            docker compose --profile graph up -d
 services:
   qdrant:
     image: qdrant/qdrant:v1.21.0   # pinned for reproducibility on the VM
@@ -10,6 +11,23 @@ services:
       - "6334:6334"   # gRPC
     volumes:
       - qdrant_pdf_storage:/qdrant/storage
+
+  # Optional Neo4j for the GraphRAG layer (GRAPH_ENABLED=true in .env).
+  # Only started with:  docker compose --profile graph up -d
+  neo4j:
+    image: neo4j:5
+    container_name: neo4j-rag
+    profiles: ["graph"]
+    restart: unless-stopped
+    ports:
+      - "7474:7474"   # HTTP / Browser
+      - "7687:7687"   # Bolt
+    environment:
+      # Local Neo4j requires the admin username 'neo4j'. The password is
+      # interpolated from .env (gitignored) — set NEO4J_PASSWORD there and
+      # keep NEO4J_PASSWORD in the app settings in sync. Falls back to
+      # 'password' when no .env exists (fresh clone).
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-password}
 
 volumes:
   # Reuse the existing volume so ingested vectors survive container changes.

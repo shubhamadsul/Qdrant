@@ -17,6 +17,8 @@ Chunk payload schema (all chunks):
     chunk_index, text
 Document extensions:
     page_number, section_title, document_version
+Graph join key:
+    neo4j_id  (matches the Neo4j node 'id' when GRAPH_ENABLED=true)
 """
 
 import argparse
@@ -179,6 +181,9 @@ def build_records(pdf_path: Path, file_hash: str, source_type: str,
     chunk_index = 0
     for page_num, text, section in pages:
         for chunk in filter_chunks(chunk_text(text), min_chunk_chars):
+            # Deterministic point id; the same value joins Qdrant and Neo4j
+            # when the graph layer is enabled (see graphrag.py).
+            point_id = str(uuid.uuid5(NAMESPACE, f"{pdf_path.name}:{chunk_index}"))
             payload = {
                 "chunk_id": str(uuid.uuid4()),
                 "source_id": file_hash,
@@ -190,12 +195,9 @@ def build_records(pdf_path: Path, file_hash: str, source_type: str,
                 "page_number": page_num,
                 "section_title": section,
                 "document_version": doc_version,
+                "neo4j_id": point_id,
             }
-            records.append({
-                "payload": payload,
-                "point_id": str(uuid.uuid5(
-                    NAMESPACE, f"{pdf_path.name}:{chunk_index}")),
-            })
+            records.append({"payload": payload, "point_id": point_id})
             chunk_index += 1
 
     print(f"  {pdf_path.name}: {len(pages)} pages, {len(records)} chunks")
@@ -317,6 +319,22 @@ def ingest(pdf_dir: Path | str = PDF_DIR,
         for r, v in zip(all_records, vectors)
     ]
     client.upsert(collection_name=collection, points=points)
+
+    # Optional Neo4j graph layer: sync nodes for the just-ingested records.
+    # Failures are warnings only — the vector store stays the source of truth.
+    if settings.graph_enabled:
+        try:
+            import graphrag
+            driver = graphrag.open_driver(settings)
+            try:
+                docs, chunks = graphrag.sync_records(driver, all_records)
+                print(f"Graph: synced {docs} document + {chunks} chunk node(s) "
+                      f"to Neo4j ({settings.neo4j_url}).")
+            finally:
+                driver.close()
+        except Exception as e:
+            print(f"WARNING: Neo4j graph sync failed ({e}) — continuing with "
+                  f"the vector store only. Check NEO4J_* settings in .env.")
 
     today = date.today().isoformat()
     for name, (file_hash, n_chunks) in all_hashes.items():

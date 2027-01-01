@@ -33,6 +33,10 @@ def make_settings(**overrides) -> Settings:
         qdrant_url="http://localhost:6333",
         qdrant_api_key=None,
         collection="pdfs_test",
+        graph_enabled=False,
+        neo4j_url="neo4j://localhost:7687",
+        neo4j_user="neo4j",
+        neo4j_password="password",
         pdf_dir="pdfs",
         chunk_size=900,
         chunk_overlap=150,
@@ -163,6 +167,30 @@ def test_legacy_fallbacks(monkeypatch):
     assert s.embedding_model == "legacy-embed"
     assert s.chat_model == "legacy-chat"
     assert s.collection == "pdfs_legacy_embed"
+
+
+# ---------------------------------------------------------------- graphrag config
+
+def test_graph_defaults_off(monkeypatch):
+    for var in ("GRAPH_ENABLED", "NEO4J_URL", "NEO4J_USER", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+    s = get_settings()
+    assert s.graph_enabled is False
+    assert s.neo4j_url == "neo4j://localhost:7687"
+    assert s.neo4j_user == "neo4j"
+    assert s.neo4j_password == "password"
+
+
+def test_graph_enabled_env(monkeypatch):
+    monkeypatch.setenv("GRAPH_ENABLED", "true")
+    monkeypatch.setenv("NEO4J_URL", "neo4j://myhost:7687")
+    monkeypatch.setenv("NEO4J_USER", "graphuser")
+    monkeypatch.setenv("NEO4J_PASSWORD", "secret")
+    s = get_settings()
+    assert s.graph_enabled is True
+    assert s.neo4j_url == "neo4j://myhost:7687"
+    assert s.neo4j_user == "graphuser"
+    assert s.neo4j_password == "secret"
 
 
 # ---------------------------------------------------------------- dimension check
